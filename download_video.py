@@ -61,7 +61,23 @@ ACCOUNT_FILE = os.path.join(SCRIPT_DIR, "account.json")
 
 # Gemeinsamer Login-Zustand für alle Worker-Threads
 _login_lock = threading.Lock()
-_login_state = {"cookies": None, "failed_creds": set(), "needed": False}
+_login_state = {"cookies": None, "failed_creds": set(), "needed": False, "generation": 0}
+
+# Die Hoster-Links (/r?t=...) werden NACHEINANDER aufgelöst: Bei parallelen Abfragen aus
+# derselben Sitzung liefert die Seite sonst statt der Weiterleitung die Captcha-"frameBridge".
+# Die eigentlichen Downloads laufen trotzdem parallel.
+_resolve_lock = threading.Lock()
+_resolve_state = {"last": 0.0}
+RESOLVE_INTERVAL = 1.0   # Mindestabstand zwischen zwei Link-Auflösungen (Sekunden)
+RESOLVE_ATTEMPTS = 5
+
+
+def short_url(u, n=90):
+    return u if len(u) <= n else u[:n] + "..."
+
+
+def is_captcha_page(text):
+    return "frameBridge" in text or "g-recaptcha" in text or "cf-challenge" in text
 
 
 def _apply_shared_login(scraper):
@@ -237,6 +253,7 @@ class VoeDownloader:
 
             if self.login(creds[0], creds[1], login_base):
                 _login_state["cookies"] = self.scraper.cookies.copy()
+                _login_state["generation"] += 1
                 self.logged_in = True
                 return True
             _login_state["failed_creds"].add(creds)
@@ -580,7 +597,7 @@ class VoeDownloader:
         return found
 
     def fetch_page(self, url, referer=None):
-        logger.info(f"[*] Lade Seite: {url}")
+        logger.info(f"[*] Lade Seite: {short_url(url)}")
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Referer": referer if referer else url
@@ -610,7 +627,7 @@ class VoeDownloader:
 
         # Standard-Abfrage falls der Bypass fehlschlägt oder es keine Weiterleitungs-URL ist
         res = self.scraper.get(url, headers=headers, timeout=15)
-        logger.info(f"[*] Status: {res.status_code} | Finale URL: {res.url} | Länge: {len(res.text)} Bytes")
+        logger.debug(f"[*] Status: {res.status_code} | Finale URL: {short_url(res.url)} | Länge: {len(res.text)} Bytes")
         
         # Cloudflare oder Blockierungserkennung
         low = res.text.lower()
@@ -810,10 +827,106 @@ class VoeDownloader:
             voe_options.sort(key=lambda x: x['priority'])
             
             selected = voe_options[0]
-            logger.info(f"[+] Serien-Hoster erkannt: VOE ({selected['label']}) -> {selected['url']}")
+            logger.info(f"[+] Hoster: VOE ({selected['label']})")
             return selected['url']
         except Exception as e:
             logger.error(f"[!] Fehler beim Extrahieren des Serien-Links: {e}")
+        return None
+
+    def relogin(self, seen_generation, base_url, email=None, password=None):
+        """Neu einloggen, falls die Sitzung abgelaufen ist (nur einmal für alle Worker)."""
+        with _login_lock:
+            if _login_state["generation"] != seen_generation:
+                # Ein anderer Thread hat sich schon neu eingeloggt
+                _apply_shared_login(self.scraper)
+                self.logged_in = True
+                return True
+            creds = (email, password) if (email and password) else load_account()
+            if not creds:
+                return False
+            logger.info("[*] Sitzung scheint abgelaufen, logge neu ein...")
+            self.scraper.cookies.clear()
+            if self.login(creds[0], creds[1], base_url):
+                _login_state["cookies"] = self.scraper.cookies.copy()
+                _login_state["generation"] += 1
+                self.logged_in = True
+                return True
+            return False
+
+    def resolve_episode(self, episode_url, email=None, password=None):
+        """Episodenseite -> VOE-Hoster-Link -> Weiterleitungsziel.
+
+        Gibt ("id", video_id), ("url", ziel_url) oder None zurück.
+        Läuft unter einer globalen Sperre (nacheinander) und wiederholt bei Captcha-Seite.
+        """
+        from urllib.parse import urlparse
+        parsed = urlparse(episode_url)
+        base_url = f"{parsed.scheme}://{parsed.netloc}"
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
+        relogged = False
+
+        for attempt in range(1, RESOLVE_ATTEMPTS + 1):
+            generation = _login_state["generation"]
+            with _resolve_lock:
+                wait = RESOLVE_INTERVAL - (time.time() - _resolve_state["last"])
+                if wait > 0:
+                    time.sleep(wait)
+                if _login_state["cookies"] is not None:
+                    _apply_shared_login(self.scraper)
+                try:
+                    # Frische Episodenseite = frischer Hoster-Token
+                    page = self.scraper.get(episode_url, headers=headers, timeout=15)
+                    voe_redirect = self.extract_voe_from_aniworld(page.text, page.url)
+                    if not voe_redirect:
+                        logger.error(f"[!] Kein VOE-Hoster auf der Episodenseite gefunden (Status {page.status_code}).")
+                        return None
+                    headers["Referer"] = page.url
+                    res = self.scraper.get(voe_redirect, headers=headers, allow_redirects=False, timeout=15)
+                    location = res.headers.get("Location")
+                    body = res.text if not location else ""
+                    # Aktualisierte Sitzungs-Cookies an die anderen Worker weitergeben
+                    if _login_state["cookies"] is not None:
+                        _login_state["cookies"].update(self.scraper.cookies)
+                except Exception as e:
+                    logger.warning(f"[!] Fehler beim Auflösen (Versuch {attempt}/{RESOLVE_ATTEMPTS}): {e}")
+                    location, body = None, ""
+                finally:
+                    _resolve_state["last"] = time.time()
+
+            if location:
+                m = re.search(r'/e/([a-z0-9]{12})', location)
+                if m:
+                    logger.info(f"[+] Video-ID: {m.group(1)} (über {urlparse(location).netloc})")
+                    return ("id", m.group(1))
+                logger.info(f"[+] Weiterleitung auf: {short_url(location)}")
+                return ("url", location)
+
+            if is_captcha_page(body):
+                if not self.logged_in and _login_state["cookies"] is None:
+                    # Noch nicht eingeloggt: einloggen (Abfrage nur im Hauptthread)
+                    if not self.load_and_login(email, password, base_url):
+                        if threading.current_thread() is threading.main_thread() and interactive_login(base_url):
+                            _apply_shared_login(self.scraper)
+                            self.logged_in = True
+                        else:
+                            _login_state["needed"] = True
+                            logger.error("[!] Seite verlangt Login/Captcha, Login nicht möglich.")
+                            return None
+                    continue
+                if attempt >= 2 and not relogged:
+                    relogged = True
+                    if self.relogin(generation, base_url, email, password):
+                        continue
+                delay = min(2 * attempt, 8)
+                logger.warning(f"[!] Seite verlangt Captcha (Versuch {attempt}/{RESOLVE_ATTEMPTS}), neuer Versuch in {delay}s...")
+                time.sleep(delay)
+                continue
+
+            if body:
+                logger.warning(f"[!] Unerwartete Antwort vom Hoster-Link (Status {res.status_code}, {len(body)} Bytes).")
+                time.sleep(2)
+
+        logger.error("[!] Hoster-Link ließ sich nicht auflösen (Seite zeigt weiter das Captcha).")
         return None
 
     def get_direct_link(self, url, email=None, password=None):
@@ -827,20 +940,25 @@ class VoeDownloader:
             is_series_hub = "aniworld.to" in url or "s.to" in url or "serienstream.to" in url or "/serie/" in url or "/stream/" in url
             original_url = url
             if is_series_hub:
-                logger.info(f"[*] Serien-Hub-URL erkannt: {url}")
-                html, final_url = self.fetch_page(url)
-                voe_redirect = self.extract_voe_from_aniworld(html, final_url)
-                if voe_redirect:
-                    url = voe_redirect
-                else:
-                    logger.error("[!] Fehler: Kein VOE-Hoster auf der Episodenseite gefunden.")
+                resolved = self.resolve_episode(url, email, password)
+                if not resolved:
                     return None
+                kind, value = resolved
+                if kind == "id":
+                    found = self.find_mirror_page(value, original_url)
+                    if found:
+                        link = self.decrypt_page_source(found[0]) or self.extract_direct_url(found[0])
+                        if link:
+                            return link
+                    logger.error("[!] Kein VOE-Mirror lieferte einen Video-Stream.")
+                    return None
+                url = value  # anderes Weiterleitungsziel: normal weiterverarbeiten
 
             # 1. Hauptseite laden (inklusive Weiterleitungs-Handling)
             html, final_url = self.fetch_page(url, referer=original_url if is_series_hub else None)
             
             # Falls wir die Captcha-Bridge geladen haben, versuchen wir den automatischen Login
-            if "frameBridge" in html or "g-recaptcha" in html or "cf-challenge" in html:
+            if is_captcha_page(html):
                 logger.warning("[!] Captcha-Blockade oder Login-Abfrage erkannt.")
                 from urllib.parse import urlparse
                 parsed = urlparse(final_url)
@@ -886,10 +1004,10 @@ class VoeDownloader:
 
             if not video_id:
                 logger.error("[!] Fehler: Video-ID konnte nicht im Quelltext gefunden werden.")
-                if len(html) < 2000:
-                    logger.info(f"[*] Kompletter Quelltext der Seite:\n{html}")
+                if is_captcha_page(html):
+                    logger.error("[!] Die Seite zeigt ein Captcha statt des Videos.")
                 else:
-                    logger.info(f"[*] Quelltext-Vorschau (erste 400 Zeichen): {repr(html[:400])}")
+                    logger.debug(f"[*] Quelltext-Vorschau (erste 400 Zeichen): {repr(html[:400])}")
                 title_match = re.search(r"<title>([^<]+)</title>", html, re.IGNORECASE)
                 if title_match:
                     logger.info(f"[*] HTML Titel der Seite: '{title_match.group(1).strip()}'")
