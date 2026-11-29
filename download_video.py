@@ -68,8 +68,13 @@ _login_state = {"cookies": None, "failed_creds": set(), "needed": False, "genera
 # Die eigentlichen Downloads laufen trotzdem parallel.
 _resolve_lock = threading.Lock()
 _resolve_state = {"last": 0.0}
-RESOLVE_INTERVAL = 1.0   # Mindestabstand zwischen zwei Link-Auflösungen (Sekunden)
-RESOLVE_ATTEMPTS = 5
+RESOLVE_INTERVAL = 2.0   # Mindestabstand zwischen zwei Link-Auflösungen (Sekunden), --delay
+RESOLVE_ATTEMPTS = 3
+
+# Verlangt die Seite bei mehreren Episoden hintereinander nur noch ein Captcha, hat sie
+# Konto/IP vorübergehend gesperrt. Dann nicht weiter anfragen (verlängert die Sperre nur).
+_captcha_state = {"blocked": False, "streak": 0, "relogged": False}
+CAPTCHA_BLOCK_AFTER = 2  # so viele Episoden in Folge mit Dauer-Captcha -> Sperre angenommen
 
 
 def short_url(u, n=90):
@@ -78,6 +83,14 @@ def short_url(u, n=90):
 
 def is_captcha_page(text):
     return "frameBridge" in text or "g-recaptcha" in text or "cf-challenge" in text
+
+
+def bridge_error(text):
+    """Liest die Fehlermeldung (var err = ...) aus der frameBridge-Seite, falls vorhanden."""
+    m = re.search(r'var\s+err\s*=\s*("(?:[^"\\]|\\.)*"|null)', text)
+    if m and m.group(1) != "null":
+        return m.group(1).strip('"')
+    return None
 
 
 def _apply_shared_login(scraper):
@@ -302,7 +315,13 @@ class VoeDownloader:
             post_soup = BeautifulSoup(post_res.text, "html.parser")
             still_login_form = post_soup.find("input", {"type": "password"}) is not None
             if post_res.status_code < 400 and not still_login_form:
-                logger.info("[+] Login erfolgreich! Captcha-Bypass ist jetzt aktiv.")
+                logger.info("[+] Login erfolgreich.")
+                try:
+                    home = self.scraper.get(base_url, headers={"User-Agent": ua}, timeout=15).text.lower()
+                    if not any(k in home for k in ("logout", "abmelden", "ausloggen")):
+                        logger.warning("[!] Login konnte nicht bestätigt werden (kein Logout-Link auf der Startseite gefunden).")
+                except Exception:
+                    pass
                 return True
 
             # Fehlermeldung der Seite anzeigen, damit man sieht, was wirklich los ist
@@ -863,9 +882,12 @@ class VoeDownloader:
         parsed = urlparse(episode_url)
         base_url = f"{parsed.scheme}://{parsed.netloc}"
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
-        relogged = False
+        last_err = None
 
         for attempt in range(1, RESOLVE_ATTEMPTS + 1):
+            if _captcha_state["blocked"]:
+                logger.warning("[!] Übersprungen: Die Seite verlangt gerade für jeden Link ein Captcha.")
+                return None
             generation = _login_state["generation"]
             with _resolve_lock:
                 wait = RESOLVE_INTERVAL - (time.time() - _resolve_state["last"])
@@ -894,6 +916,7 @@ class VoeDownloader:
                     _resolve_state["last"] = time.time()
 
             if location:
+                _captcha_state["streak"] = 0
                 m = re.search(r'/e/([a-z0-9]{12})', location)
                 if m:
                     logger.info(f"[+] Video-ID: {m.group(1)} (über {urlparse(location).netloc})")
@@ -913,12 +936,17 @@ class VoeDownloader:
                             logger.error("[!] Seite verlangt Login/Captcha, Login nicht möglich.")
                             return None
                     continue
-                if attempt >= 2 and not relogged:
-                    relogged = True
+                last_err = bridge_error(body) or last_err
+                if attempt == RESOLVE_ATTEMPTS:
+                    break
+                # Einmal pro Programmlauf neu einloggen (falls die Sitzung abgelaufen ist)
+                if attempt == 1 and not _captcha_state["relogged"]:
+                    _captcha_state["relogged"] = True
                     if self.relogin(generation, base_url, email, password):
                         continue
-                delay = min(2 * attempt, 8)
-                logger.warning(f"[!] Seite verlangt Captcha (Versuch {attempt}/{RESOLVE_ATTEMPTS}), neuer Versuch in {delay}s...")
+                delay = 5 * attempt
+                extra = f" (Meldung der Seite: {last_err})" if last_err else ""
+                logger.warning(f"[!] Seite verlangt Captcha{extra} - Versuch {attempt}/{RESOLVE_ATTEMPTS}, warte {delay}s...")
                 time.sleep(delay)
                 continue
 
@@ -926,7 +954,13 @@ class VoeDownloader:
                 logger.warning(f"[!] Unerwartete Antwort vom Hoster-Link (Status {res.status_code}, {len(body)} Bytes).")
                 time.sleep(2)
 
-        logger.error("[!] Hoster-Link ließ sich nicht auflösen (Seite zeigt weiter das Captcha).")
+        extra = f" Meldung der Seite: {last_err}" if last_err else ""
+        logger.error(f"[!] Hoster-Link ließ sich nicht auflösen, die Seite zeigt weiter das Captcha.{extra}")
+        _captcha_state["streak"] += 1
+        if _captcha_state["streak"] >= CAPTCHA_BLOCK_AFTER and not _captcha_state["blocked"]:
+            _captcha_state["blocked"] = True
+            logger.error("[!] Die Seite verlangt bei jeder Episode ein Captcha (Sperre wegen zu vieler Abfragen).")
+            logger.error("[!] Weitere Abfragen werden gestoppt, damit die Sperre nicht länger dauert.")
         return None
 
     def get_direct_link(self, url, email=None, password=None):
@@ -1057,7 +1091,7 @@ class VoeDownloader:
             direct_link = None
 
         if not direct_link:
-            logger.error("[!] AUTOMATISIERUNG GESCHEITERT: Kein gültiger Video-Stream von den VOE-Mirrors antwortet aktuell.")
+            logger.error("[!] Kein Download-Link gefunden - Episode übersprungen.")
             return False
 
         # Dateiname ermitteln oder generieren
@@ -1363,6 +1397,10 @@ if __name__ == "__main__":
     parser.add_argument("--email", "-e", help="E-Mail für s.to/aniworld.to Login (zur Umgehung von Captchas)")
     parser.add_argument("--password", "-p", help="Passwort für s.to/aniworld.to Login")
     parser.add_argument("--lang", "-l", default="german", choices=["german", "english", "gersub", "engsub"], help="Bevorzugte Sprache")
+    parser.add_argument("--delay", "-delay", type=float, default=RESOLVE_INTERVAL,
+                        help=f"Sekunden Abstand zwischen zwei Link-Abfragen bei der Seite (Standard: {RESOLVE_INTERVAL:g})")
+    parser.add_argument("--captcha-pause", "-captcha-pause", type=float, default=0, metavar="MINUTEN",
+                        help="Bei Captcha-Sperre so viele Minuten warten und es dann erneut versuchen (Standard: aus)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Ausführliche Logging-Ausgabe (DEBUG Level)")
     parser.add_argument("--quiet", "-q", action="store_true", help="Stumme Logging-Ausgabe (nur ERROR Level)")
     args, unknown = parser.parse_known_args()
@@ -1395,6 +1433,7 @@ if __name__ == "__main__":
         logger.warning(f"[!] Überzählige Argumente werden ignoriert: {' '.join(positional_rem)}")
     
     is_batch_mode = bool(args.urls or args.batch or args.range)
+    RESOLVE_INTERVAL = max(0.0, args.delay)
     
     urls_to_download = []
     dest_folder = args.output or "."
@@ -1487,9 +1526,24 @@ if __name__ == "__main__":
         if failed and _login_state["needed"] and _login_state["cookies"] is None:
             if not interactive_login(site):
                 logger.error("[!] Ohne Login geht es nicht. Lege ein Konto an oder starte mit --email/--password.")
-        # Fehlgeschlagene Episoden noch einmal versuchen
-        if failed and (_login_state["cookies"] is not None or not _login_state["needed"]):
+        # Fehlgeschlagene Episoden noch einmal versuchen (nicht bei Captcha-Sperre - das verlängert sie nur)
+        if failed and not _captcha_state["blocked"] and (_login_state["cookies"] is not None or not _login_state["needed"]):
             logger.info(f"[*] Neuer Versuch für {len(failed)} fehlgeschlagene Episode(n)...")
+            results.update(download_batch(failed, dest_folder, args.email, args.password, args.lang, args.workers))
+
+        # Captcha-Sperre: auf Wunsch warten und später automatisch weitermachen
+        rounds = 0
+        while _captcha_state["blocked"] and args.captcha_pause > 0 and rounds < 8:
+            failed = [u for u, ok in results.items() if not ok]
+            if not failed:
+                break
+            rounds += 1
+            logger.info(f"[*] Captcha-Sperre: warte {args.captcha_pause:g} Minuten, dann Versuch {rounds}/8 für {len(failed)} Episode(n)...")
+            try:
+                time.sleep(args.captcha_pause * 60)
+            except KeyboardInterrupt:
+                break
+            _captcha_state.update(blocked=False, streak=0, relogged=False)
             results.update(download_batch(failed, dest_folder, args.email, args.password, args.lang, args.workers))
 
         ok_list = [episode_label(u) for u in urls_to_download if results.get(u)]
@@ -1499,4 +1553,8 @@ if __name__ == "__main__":
             logger.info(f"[+] Erfolgreich: {', '.join(ok_list)}")
         if bad_list:
             logger.error(f"[!] Fehlgeschlagen: {', '.join(bad_list)}")
+        if _captcha_state["blocked"]:
+            logger.error("[!] Grund: Die Seite verlangt gerade für jeden Link ein Captcha (vorübergehende Sperre).")
+            logger.error("[!] Starte später einfach denselben Befehl erneut, fertige Folgen werden übersprungen.")
+            logger.error("[!] Oder automatisch warten lassen: denselben Befehl mit  --captcha-pause 30  anhängen.")
         sys.exit(0 if results and all(results.values()) else 1)
