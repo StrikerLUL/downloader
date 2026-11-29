@@ -49,6 +49,112 @@ active_downloads = set()
 active_downloads_lock = threading.Lock()
 logger = logging.getLogger("downloads")
 
+# Zuletzt funktionierender VOE-Mirror (wird von allen Episoden/Threads geteilt,
+# damit nicht jede Episode wieder alle toten Mirrors abklappern muss)
+_good_mirror = None
+_good_mirror_lock = threading.Lock()
+MIRROR_TIMEOUT = (5, 12)  # (Verbindungsaufbau, Lesen) in Sekunden
+
+DEFAULT_BASE_URL = "http://186.2.175.5"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+ACCOUNT_FILE = os.path.join(SCRIPT_DIR, "account.json")
+
+# Gemeinsamer Login-Zustand für alle Worker-Threads
+_login_lock = threading.Lock()
+_login_state = {"cookies": None, "failed_creds": set(), "needed": False, "generation": 0}
+
+# Die Hoster-Links (/r?t=...) werden NACHEINANDER aufgelöst: Bei parallelen Abfragen aus
+# derselben Sitzung liefert die Seite sonst statt der Weiterleitung die Captcha-"frameBridge".
+# Die eigentlichen Downloads laufen trotzdem parallel.
+_resolve_lock = threading.Lock()
+_resolve_state = {"last": 0.0}
+RESOLVE_INTERVAL = 2.0   # Mindestabstand zwischen zwei Link-Auflösungen (Sekunden), --delay
+RESOLVE_ATTEMPTS = 3
+
+# Verlangt die Seite bei mehreren Episoden hintereinander nur noch ein Captcha, hat sie
+# Konto/IP vorübergehend gesperrt. Dann nicht weiter anfragen (verlängert die Sperre nur).
+_captcha_state = {"blocked": False, "streak": 0, "relogged": False}
+CAPTCHA_BLOCK_AFTER = 2  # so viele Episoden in Folge mit Dauer-Captcha -> Sperre angenommen
+
+
+def short_url(u, n=90):
+    return u if len(u) <= n else u[:n] + "..."
+
+
+def is_captcha_page(text):
+    return "frameBridge" in text or "g-recaptcha" in text or "cf-challenge" in text
+
+
+def bridge_error(text):
+    """Liest die Fehlermeldung (var err = ...) aus der frameBridge-Seite, falls vorhanden."""
+    m = re.search(r'var\s+err\s*=\s*("(?:[^"\\]|\\.)*"|null)', text)
+    if m and m.group(1) != "null":
+        return m.group(1).strip('"')
+    return None
+
+
+def _apply_shared_login(scraper):
+    """Übernimmt die Login-Cookies (falls vorhanden) in eine Session."""
+    cookies = _login_state["cookies"]
+    if cookies is None:
+        return False
+    scraper.cookies.update(cookies)
+    return True
+
+
+def load_account():
+    """Liest (email, passwort) aus account.json neben dem Skript (oder im aktuellen Ordner)."""
+    import json
+    for path in (ACCOUNT_FILE, os.path.abspath("account.json")):
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("email") and data.get("password"):
+                    return (data["email"].strip(), data["password"])
+            except Exception as e:
+                logger.error(f"[!] Fehler beim Lesen von {path}: {e}")
+    return None
+
+
+def save_account(email, password):
+    import json
+    try:
+        with open(ACCOUNT_FILE, "w", encoding="utf-8") as f:
+            json.dump({"email": email, "password": password}, f)
+        try:
+            os.chmod(ACCOUNT_FILE, 0o600)
+        except Exception:
+            pass
+        logger.info(f"[+] Zugangsdaten gespeichert in {ACCOUNT_FILE}")
+    except Exception as e:
+        logger.warning(f"[!] Konnte {ACCOUNT_FILE} nicht speichern: {e}")
+
+
+def interactive_login(base_url=None, attempts=3):
+    """Fragt (nur im Hauptthread!) nach Zugangsdaten, bis der Login klappt."""
+    if not sys.stdin.isatty():
+        return False
+    import getpass
+    d = VoeDownloader()
+    if d.load_and_login(base_url=base_url):
+        return True
+    logger.info("[*] Login wird benötigt (kostenloses Konto auf SerienStream/s.to).")
+    for i in range(attempts):
+        try:
+            email = input("E-Mail: ").strip()
+            password = getpass.getpass("Passwort: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+        if not email or not password:
+            return False
+        if d.load_and_login(email, password, base_url):
+            save_account(email, password)
+            return True
+        logger.error(f"[!] Login fehlgeschlagen ({i + 1}/{attempts}).")
+    return False
+
 def setup_logging(verbose=False, quiet=False):
     if quiet:
         level = logging.ERROR
@@ -64,12 +170,20 @@ def setup_logging(verbose=False, quiet=False):
     for handler in list(root_logger.handlers):
         root_logger.removeHandler(handler)
         
-    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+    class _EpisodeTag(logging.Filter):
+        # Bei parallelen Downloads zeigt jede Zeile, zu welcher Episode sie gehört
+        def filter(self, record):
+            name = record.threadName
+            record.ep = "" if name == "MainThread" or name.startswith(("ThreadPool", "Thread-")) else f"[{name}] "
+            return True
+
+    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(ep)s%(message)s')
     
     # Console handler
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(level)
     console_handler.setFormatter(formatter)
+    console_handler.addFilter(_EpisodeTag())
     root_logger.addHandler(console_handler)
     
     # Attempt log file in /var/log/vid_download/downloads.log
@@ -97,6 +211,7 @@ def setup_logging(verbose=False, quiet=False):
         file_handler = logging.FileHandler(log_file, encoding='utf-8')
         file_handler.setLevel(level)
         file_handler.setFormatter(formatter)
+        file_handler.addFilter(_EpisodeTag())
         root_logger.addHandler(file_handler)
         
     # Silence verbose library loggers
@@ -126,72 +241,101 @@ class VoeDownloader:
             "ceremonioustakeintoaccountcustomer.com",
             "nicolehappyoutside.com",
         ]
-        self.logged_in = False
         self.preferred_lang = preferred_lang
+        # Falls bereits (von einem anderen Thread) eingeloggt wurde: Session übernehmen
+        self.logged_in = _apply_shared_login(self.scraper)
 
     def load_and_login(self, email=None, password=None, base_url=None):
+        """Loggt sich ein (einmal pro Programmlauf, Session wird mit allen Workern geteilt)."""
         if self.logged_in:
             return True
-            
-        login_base = base_url if base_url else "http://186.2.175.5"
-        
-        # Falls Zugangsdaten direkt übergeben wurden
-        if email and password:
-            self.logged_in = self.login(email, password, login_base)
-            return self.logged_in
-            
-        import json
-        account_file = "account.json"
-        
-        if os.path.exists(account_file):
-            try:
-                with open(account_file, "r") as f:
-                    data = json.load(f)
-                email_json = data.get("email")
-                password_json = data.get("password")
-                if email_json and password_json:
-                    self.logged_in = self.login(email_json, password_json, login_base)
-                    return self.logged_in
-            except Exception as e:
-                logger.error(f"[!] Fehler beim Laden von account.json: {e}")
-        return False
+        login_base = base_url if base_url else DEFAULT_BASE_URL
+
+        with _login_lock:
+            # Hat ein anderer Thread sich inzwischen eingeloggt?
+            if _apply_shared_login(self.scraper):
+                self.logged_in = True
+                return True
+
+            creds = (email, password) if (email and password) else load_account()
+            if not creds:
+                return False
+            # Dieselben Zugangsdaten nicht immer wieder probieren, wenn sie schon gescheitert sind
+            if creds in _login_state["failed_creds"]:
+                return False
+
+            if self.login(creds[0], creds[1], login_base):
+                _login_state["cookies"] = self.scraper.cookies.copy()
+                _login_state["generation"] += 1
+                self.logged_in = True
+                return True
+            _login_state["failed_creds"].add(creds)
+            return False
 
     def login(self, email, password, base_url):
-        logger.info(f"[*] Versuche automatischen Login für {email} auf {base_url}...")
+        logger.info(f"[*] Login auf {base_url} als {email}...")
         try:
             from urllib.parse import urljoin
             login_url = urljoin(base_url, "/login")
-            
-            # 1. CSRF Token holen
-            res = self.scraper.get(login_url, timeout=15)
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+            res = self.scraper.get(login_url, headers={"User-Agent": ua}, timeout=15)
             soup = BeautifulSoup(res.text, "html.parser")
-            token_input = soup.find("input", {"name": "_token"})
-            if not token_input:
-                logger.error("[!] Login-Fehler: Kein CSRF-Token auf der Seite gefunden.")
+
+            # Das Formular mit dem Passwortfeld suchen und alle (versteckten) Felder übernehmen
+            pw_input = soup.find("input", {"type": "password"})
+            form = pw_input.find_parent("form") if pw_input else None
+            if not form:
+                logger.error(f"[!] Login-Fehler: Kein Login-Formular auf {login_url} gefunden (Status {res.status_code}).")
                 return False
-                
-            csrf_token = token_input.get("value")
-            
-            # 2. Login absenden
-            payload = {
-                "_token": csrf_token,
-                "email": email,
-                "password": password
-            }
-            
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Referer": login_url
-            }
-            
-            post_res = self.scraper.post(login_url, data=payload, headers=headers, timeout=15)
-            
-            if "login" not in post_res.url.lower():
-                logger.info("[+] Login erfolgreich! Captcha-Bypass ist jetzt aktiv.")
+
+            payload = {}
+            for inp in form.find_all("input"):
+                name = inp.get("name")
+                if not name:
+                    continue
+                if inp.get("type") in ("checkbox", "radio") and not inp.has_attr("checked"):
+                    continue
+                payload[name] = inp.get("value", "")
+
+            email_input = (form.find("input", {"type": "email"})
+                           or form.find("input", {"name": re.compile(r"mail|user|login", re.I)}))
+            email_field = email_input.get("name") if email_input else "email"
+            payload[email_field] = email
+            payload[pw_input.get("name") or "password"] = password
+            # "Angemeldet bleiben" aktivieren, falls vorhanden
+            remember = form.find("input", {"name": re.compile(r"remember", re.I)})
+            if remember is not None:
+                payload[remember.get("name")] = remember.get("value") or "1"
+
+            action = urljoin(res.url, form.get("action") or login_url)
+            headers = {"User-Agent": ua, "Referer": res.url, "Origin": base_url.rstrip("/")}
+            post_res = self.scraper.post(action, data=payload, headers=headers, timeout=15)
+
+            post_soup = BeautifulSoup(post_res.text, "html.parser")
+            still_login_form = post_soup.find("input", {"type": "password"}) is not None
+            if post_res.status_code < 400 and not still_login_form:
+                logger.info("[+] Login erfolgreich.")
+                try:
+                    home = self.scraper.get(base_url, headers={"User-Agent": ua}, timeout=15).text.lower()
+                    if not any(k in home for k in ("logout", "abmelden", "ausloggen")):
+                        logger.warning("[!] Login konnte nicht bestätigt werden (kein Logout-Link auf der Startseite gefunden).")
+                except Exception:
+                    pass
                 return True
+
+            # Fehlermeldung der Seite anzeigen, damit man sieht, was wirklich los ist
+            if post_res.status_code == 419:
+                reason = "Sitzung/CSRF-Token abgelaufen (HTTP 419)"
+            elif post_res.status_code == 429:
+                reason = "Zu viele Login-Versuche (HTTP 429) - bitte ein paar Minuten warten"
             else:
-                logger.error("[!] Login-Fehler: Ungültige Zugangsdaten.")
-                return False
+                msgs = [e.get_text(" ", strip=True) for e in post_soup.select(
+                    ".alert, .error, .errors, .invalid-feedback, .messageAlert, .text-danger, [role=alert]")]
+                msgs = [m for m in msgs if m]
+                reason = "; ".join(dict.fromkeys(msgs))[:300] or f"Seite zeigt wieder das Login-Formular (HTTP {post_res.status_code})"
+            logger.error(f"[!] Login fehlgeschlagen: {reason}")
+            return False
         except Exception as e:
             logger.error(f"[!] Login-Fehler: {e}")
         return False
@@ -326,6 +470,12 @@ class VoeDownloader:
                 "-o", filename,      # Dateiname
                 f"--referer={referer}",
                 "--file-allocation=none",
+                "--continue=true",            # abgebrochene Downloads fortsetzen
+                "--auto-file-renaming=false", # keine "Datei.1.mp4"-Duplikate
+                "--max-tries=10",
+                "--retry-wait=3",
+                "--connect-timeout=10",
+                "--timeout=30",
                 "--console-log-level=notice",
                 "--summary-interval=5",
                 "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -397,8 +547,76 @@ class VoeDownloader:
             logger.error(f"[!] Fehler beim Download: {e}")
             return False
 
+    @staticmethod
+    def _is_player_page(text):
+        return "application/json" in text or "window.c" in text
+
+    def _try_mirror(self, mirror, video_id, referer):
+        """Lädt die Player-Seite eines Mirrors. Gibt (html, url) zurück oder None."""
+        mirror_url = f"https://{mirror}/e/{video_id}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Referer": referer,
+        }
+        # Eigene Session pro Abfrage, damit parallele Abfragen sich nicht stören
+        scraper = cloudscraper.create_scraper(browser={'browser': 'chrome', 'platform': 'windows', 'mobile': False})
+        try:
+            res = scraper.get(mirror_url, headers=headers, timeout=MIRROR_TIMEOUT)
+            if res.status_code != 200:
+                logger.debug(f"[-] Mirror {mirror}: Status {res.status_code}")
+                return None
+            m_js = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", res.text)
+            if m_js:
+                active_url = m_js.group(1)
+                if any(bad in active_url.lower() for bad in ["hugedomains", "payment-plan", "domain"]):
+                    logger.debug(f"[-] Mirror {mirror} ist geparkt ({active_url})")
+                    return None
+                headers["Referer"] = mirror_url
+                active_res = scraper.get(active_url, headers=headers, timeout=MIRROR_TIMEOUT)
+                if active_res.status_code == 200 and self._is_player_page(active_res.text):
+                    return active_res.text, active_res.url
+                return None
+            if self._is_player_page(res.text):
+                return res.text, res.url
+        except Exception as e:
+            logger.debug(f"[-] Mirror {mirror}: {e}")
+        return None
+
+    def find_mirror_page(self, video_id, referer):
+        """Sucht einen funktionierenden Mirror: erst den zuletzt erfolgreichen, dann alle parallel."""
+        global _good_mirror
+        with _good_mirror_lock:
+            cached = _good_mirror
+        if cached:
+            result = self._try_mirror(cached, video_id, referer)
+            if result:
+                logger.info(f"[+] Mirror {cached} (bewährt) liefert den Player.")
+                return result
+
+        others = [m for m in self.mirrors if m != cached]
+        logger.info(f"[*] Prüfe {len(others)} VOE-Mirrors parallel...")
+        pool = ThreadPoolExecutor(max_workers=len(others) or 1)
+        futures = {pool.submit(self._try_mirror, m, video_id, referer): m for m in others}
+        found = None
+        try:
+            for fut in as_completed(futures):
+                result = fut.result()
+                if result:
+                    mirror = futures[fut]
+                    with _good_mirror_lock:
+                        _good_mirror = mirror
+                    logger.info(f"[+] Funktionierender Mirror gefunden: {mirror}")
+                    found = result
+                    break
+        finally:
+            # Nicht auf langsame/tote Mirrors warten
+            pool.shutdown(wait=False, cancel_futures=True)
+        if not found:
+            logger.warning("[!] Kein Mirror lieferte eine gültige Player-Seite.")
+        return found
+
     def fetch_page(self, url, referer=None):
-        logger.info(f"[*] Lade Seite: {url}")
+        logger.info(f"[*] Lade Seite: {short_url(url)}")
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Referer": referer if referer else url
@@ -420,44 +638,15 @@ class VoeDownloader:
                         video_id = video_id_match.group(1)
                         logger.info(f"[+] Video-ID erfolgreich extrahiert: {video_id}")
                         
-                        # Alle Mirrors nacheinander durchprobieren
-                        for mirror in self.mirrors:
-                            mirror_url = f"https://{mirror}/e/{video_id}"
-                            logger.info(f"[*] Versuche Mirror-Abfrage: {mirror_url}")
-                            try:
-                                m_res = self.scraper.get(mirror_url, headers=headers, timeout=15)
-                                if m_res.status_code == 200:
-                                    # Prüfen, ob eine JS-Weiterleitung auf die aktive Domain vorliegt
-                                    if "window.location.href" in m_res.text:
-                                        m_js = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", m_res.text)
-                                        if m_js:
-                                            active_url = m_js.group(1)
-                                            if "hugedomains" in active_url.lower() or "payment-plan" in active_url.lower() or "domain" in active_url.lower():
-                                                logger.warning(f"[!] Mirror {mirror} leitet auf eine geparkte/Domain-Kauf-Seite weiter ({active_url}). Überspringe...")
-                                                continue
-                                            logger.info(f"[+] Aktive Player-URL über JS-Redirect erkannt: {active_url}")
-                                            # Die aktive Player-Seite laden
-                                            headers["Referer"] = mirror_url
-                                            active_res = self.scraper.get(active_url, headers=headers, timeout=15)
-                                            logger.info(f"[+] Aktive Seite geladen. Status: {active_res.status_code} | Länge: {len(active_res.text)} Bytes")
-                                            if active_res.status_code == 200 and ("application/json" in active_res.text or "window.c" in active_res.text):
-                                                return active_res.text, active_res.url
-                                            else:
-                                                logger.warning(f"[!] Mirror {mirror} lieferte ungültige Seite (Status: {active_res.status_code}). Versuche nächsten Mirror...")
-                                                continue
-                                    
-                                    # Fallback falls keine JS-Weiterleitung vorliegt aber die Seite geladen wurde
-                                    if "application/json" in m_res.text or "window.c" in m_res.text:
-                                        logger.info("[+] Mirror-Seite direkt geladen.")
-                                        return m_res.text, m_res.url
-                            except Exception as mirror_err:
-                                logger.warning(f"[!] Fehler bei Mirror {mirror}: {mirror_err}")
+                        found = self.find_mirror_page(video_id, url)
+                        if found:
+                            return found
             except Exception as redirect_err:
                 logger.warning(f"[!] Fehler bei Direct-Location-Bypass: {redirect_err}. Weiche auf Standard-Abfrage aus...")
 
         # Standard-Abfrage falls der Bypass fehlschlägt oder es keine Weiterleitungs-URL ist
         res = self.scraper.get(url, headers=headers, timeout=15)
-        logger.info(f"[*] Status: {res.status_code} | Finale URL: {res.url} | Länge: {len(res.text)} Bytes")
+        logger.debug(f"[*] Status: {res.status_code} | Finale URL: {short_url(res.url)} | Länge: {len(res.text)} Bytes")
         
         # Cloudflare oder Blockierungserkennung
         low = res.text.lower()
@@ -657,10 +846,121 @@ class VoeDownloader:
             voe_options.sort(key=lambda x: x['priority'])
             
             selected = voe_options[0]
-            logger.info(f"[+] Serien-Hoster erkannt: VOE ({selected['label']}) -> {selected['url']}")
+            logger.info(f"[+] Hoster: VOE ({selected['label']})")
             return selected['url']
         except Exception as e:
             logger.error(f"[!] Fehler beim Extrahieren des Serien-Links: {e}")
+        return None
+
+    def relogin(self, seen_generation, base_url, email=None, password=None):
+        """Neu einloggen, falls die Sitzung abgelaufen ist (nur einmal für alle Worker)."""
+        with _login_lock:
+            if _login_state["generation"] != seen_generation:
+                # Ein anderer Thread hat sich schon neu eingeloggt
+                _apply_shared_login(self.scraper)
+                self.logged_in = True
+                return True
+            creds = (email, password) if (email and password) else load_account()
+            if not creds:
+                return False
+            logger.info("[*] Sitzung scheint abgelaufen, logge neu ein...")
+            self.scraper.cookies.clear()
+            if self.login(creds[0], creds[1], base_url):
+                _login_state["cookies"] = self.scraper.cookies.copy()
+                _login_state["generation"] += 1
+                self.logged_in = True
+                return True
+            return False
+
+    def resolve_episode(self, episode_url, email=None, password=None):
+        """Episodenseite -> VOE-Hoster-Link -> Weiterleitungsziel.
+
+        Gibt ("id", video_id), ("url", ziel_url) oder None zurück.
+        Läuft unter einer globalen Sperre (nacheinander) und wiederholt bei Captcha-Seite.
+        """
+        from urllib.parse import urlparse
+        parsed = urlparse(episode_url)
+        base_url = f"{parsed.scheme}://{parsed.netloc}"
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
+        last_err = None
+
+        for attempt in range(1, RESOLVE_ATTEMPTS + 1):
+            if _captcha_state["blocked"]:
+                logger.warning("[!] Übersprungen: Die Seite verlangt gerade für jeden Link ein Captcha.")
+                return None
+            generation = _login_state["generation"]
+            with _resolve_lock:
+                wait = RESOLVE_INTERVAL - (time.time() - _resolve_state["last"])
+                if wait > 0:
+                    time.sleep(wait)
+                if _login_state["cookies"] is not None:
+                    _apply_shared_login(self.scraper)
+                try:
+                    # Frische Episodenseite = frischer Hoster-Token
+                    page = self.scraper.get(episode_url, headers=headers, timeout=15)
+                    voe_redirect = self.extract_voe_from_aniworld(page.text, page.url)
+                    if not voe_redirect:
+                        logger.error(f"[!] Kein VOE-Hoster auf der Episodenseite gefunden (Status {page.status_code}).")
+                        return None
+                    headers["Referer"] = page.url
+                    res = self.scraper.get(voe_redirect, headers=headers, allow_redirects=False, timeout=15)
+                    location = res.headers.get("Location")
+                    body = res.text if not location else ""
+                    # Aktualisierte Sitzungs-Cookies an die anderen Worker weitergeben
+                    if _login_state["cookies"] is not None:
+                        _login_state["cookies"].update(self.scraper.cookies)
+                except Exception as e:
+                    logger.warning(f"[!] Fehler beim Auflösen (Versuch {attempt}/{RESOLVE_ATTEMPTS}): {e}")
+                    location, body = None, ""
+                finally:
+                    _resolve_state["last"] = time.time()
+
+            if location:
+                _captcha_state["streak"] = 0
+                m = re.search(r'/e/([a-z0-9]{12})', location)
+                if m:
+                    logger.info(f"[+] Video-ID: {m.group(1)} (über {urlparse(location).netloc})")
+                    return ("id", m.group(1))
+                logger.info(f"[+] Weiterleitung auf: {short_url(location)}")
+                return ("url", location)
+
+            if is_captcha_page(body):
+                if not self.logged_in and _login_state["cookies"] is None:
+                    # Noch nicht eingeloggt: einloggen (Abfrage nur im Hauptthread)
+                    if not self.load_and_login(email, password, base_url):
+                        if threading.current_thread() is threading.main_thread() and interactive_login(base_url):
+                            _apply_shared_login(self.scraper)
+                            self.logged_in = True
+                        else:
+                            _login_state["needed"] = True
+                            logger.error("[!] Seite verlangt Login/Captcha, Login nicht möglich.")
+                            return None
+                    continue
+                last_err = bridge_error(body) or last_err
+                if attempt == RESOLVE_ATTEMPTS:
+                    break
+                # Einmal pro Programmlauf neu einloggen (falls die Sitzung abgelaufen ist)
+                if attempt == 1 and not _captcha_state["relogged"]:
+                    _captcha_state["relogged"] = True
+                    if self.relogin(generation, base_url, email, password):
+                        continue
+                delay = 5 * attempt
+                extra = f" (Meldung der Seite: {last_err})" if last_err else ""
+                logger.warning(f"[!] Seite verlangt Captcha{extra} - Versuch {attempt}/{RESOLVE_ATTEMPTS}, warte {delay}s...")
+                time.sleep(delay)
+                continue
+
+            if body:
+                logger.warning(f"[!] Unerwartete Antwort vom Hoster-Link (Status {res.status_code}, {len(body)} Bytes).")
+                time.sleep(2)
+
+        extra = f" Meldung der Seite: {last_err}" if last_err else ""
+        logger.error(f"[!] Hoster-Link ließ sich nicht auflösen, die Seite zeigt weiter das Captcha.{extra}")
+        _captcha_state["streak"] += 1
+        if _captcha_state["streak"] >= CAPTCHA_BLOCK_AFTER and not _captcha_state["blocked"]:
+            _captcha_state["blocked"] = True
+            logger.error("[!] Die Seite verlangt bei jeder Episode ein Captcha (Sperre wegen zu vieler Abfragen).")
+            logger.error("[!] Weitere Abfragen werden gestoppt, damit die Sperre nicht länger dauert.")
         return None
 
     def get_direct_link(self, url, email=None, password=None):
@@ -674,41 +974,41 @@ class VoeDownloader:
             is_series_hub = "aniworld.to" in url or "s.to" in url or "serienstream.to" in url or "/serie/" in url or "/stream/" in url
             original_url = url
             if is_series_hub:
-                logger.info(f"[*] Serien-Hub-URL erkannt: {url}")
-                html, final_url = self.fetch_page(url)
-                voe_redirect = self.extract_voe_from_aniworld(html, final_url)
-                if voe_redirect:
-                    url = voe_redirect
-                else:
-                    logger.error("[!] Fehler: Kein VOE-Hoster auf der Episodenseite gefunden.")
+                resolved = self.resolve_episode(url, email, password)
+                if not resolved:
                     return None
+                kind, value = resolved
+                if kind == "id":
+                    found = self.find_mirror_page(value, original_url)
+                    if found:
+                        link = self.decrypt_page_source(found[0]) or self.extract_direct_url(found[0])
+                        if link:
+                            return link
+                    logger.error("[!] Kein VOE-Mirror lieferte einen Video-Stream.")
+                    return None
+                url = value  # anderes Weiterleitungsziel: normal weiterverarbeiten
 
             # 1. Hauptseite laden (inklusive Weiterleitungs-Handling)
             html, final_url = self.fetch_page(url, referer=original_url if is_series_hub else None)
             
             # Falls wir die Captcha-Bridge geladen haben, versuchen wir den automatischen Login
-            if "frameBridge" in html or "g-recaptcha" in html or "cf-challenge" in html:
+            if is_captcha_page(html):
                 logger.warning("[!] Captcha-Blockade oder Login-Abfrage erkannt.")
                 from urllib.parse import urlparse
                 parsed = urlparse(final_url)
                 base_url = f"{parsed.scheme}://{parsed.netloc}"
                 
-                # Wenn wir übergebene Zugangsdaten oder account.json haben, loggen wir uns ein
+                # Einloggen (Session wird mit allen Workern geteilt). Nachgefragt wird
+                # nur im Hauptthread, sonst würden sich parallele Episoden die Eingabe klauen.
                 if not self.logged_in:
                     self.load_and_login(email, password, base_url)
-                
-                # Wenn wir immer noch nicht eingeloggt sind und im interaktiven Modus sind, fragen wir nach den Zugangsdaten
-                if not self.logged_in and sys.stdin.isatty():
-                    logger.info("[*] Um den Schutz vollautomatisch zu umgehen, erstelle dir ein kostenloses Konto auf SerienStream/s.to.")
-                    logger.info("[*] Gib deine Anmeldedaten ein (werden lokal in account.json gespeichert):")
-                    email_input = input("E-Mail: ").strip()
-                    password_input = input("Passwort: ").strip()
-                    if email_input and password_input:
-                        import json
-                        with open("account.json", "w") as f:
-                            json.dump({"email": email_input, "password": password_input}, f)
-                        self.load_and_login(email_input, password_input, base_url)
-                
+                if not self.logged_in and threading.current_thread() is threading.main_thread():
+                    self.logged_in = interactive_login(base_url) and _apply_shared_login(self.scraper)
+                if not self.logged_in:
+                    _login_state["needed"] = True
+                    logger.error("[!] Login nötig, aber nicht möglich. Episode wird übersprungen.")
+                    return None
+
                 if self.logged_in:
                     logger.info("[*] Lade Seite nach erfolgreichem Login erneut...")
                     html, final_url = self.fetch_page(url, referer=original_url if is_series_hub else None)
@@ -738,10 +1038,10 @@ class VoeDownloader:
 
             if not video_id:
                 logger.error("[!] Fehler: Video-ID konnte nicht im Quelltext gefunden werden.")
-                if len(html) < 2000:
-                    logger.info(f"[*] Kompletter Quelltext der Seite:\n{html}")
+                if is_captcha_page(html):
+                    logger.error("[!] Die Seite zeigt ein Captcha statt des Videos.")
                 else:
-                    logger.info(f"[*] Quelltext-Vorschau (erste 400 Zeichen): {repr(html[:400])}")
+                    logger.debug(f"[*] Quelltext-Vorschau (erste 400 Zeichen): {repr(html[:400])}")
                 title_match = re.search(r"<title>([^<]+)</title>", html, re.IGNORECASE)
                 if title_match:
                     logger.info(f"[*] HTML Titel der Seite: '{title_match.group(1).strip()}'")
@@ -752,37 +1052,18 @@ class VoeDownloader:
             # 4. Session synchronisieren
             logger.info("[*] Synchronisiere Session...")
             try:
-                t_res = self.scraper.get("https://voe.sx/api2/session/generate-token", headers={"Referer": url})
+                t_res = self.scraper.get("https://voe.sx/api2/session/generate-token", headers={"Referer": url}, timeout=MIRROR_TIMEOUT)
                 token = t_res.json().get("token")
                 if token:
-                    self.scraper.get(f"https://voe.sx/session/sync?token={token}&redirect={url}")
+                    self.scraper.get(f"https://voe.sx/session/sync?token={token}&redirect={url}", timeout=MIRROR_TIMEOUT)
             except: pass
 
-            # 5. Alle Mirrors nach einem funktionierenden Video-Stream absuchen
-            for domain in self.mirrors:
-                embed_url = f"https://{domain}/e/{video_id}"
-                logger.info(f"[*] Prüfe Mirror {domain}...")
-                try:
-                    res = self.scraper.get(embed_url, headers={"Referer": url}, timeout=10)
-                    if res.status_code == 200:
-                        if "window.location.href" in res.text:
-                            m = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", res.text)
-                            if m:
-                                act_target = m.group(1)
-                                if not any(bad in act_target.lower() for bad in ["hugedomains", "payment-plan", "domain"]):
-                                    try:
-                                        active_res = self.scraper.get(act_target, headers={"Referer": embed_url}, timeout=10)
-                                        if active_res.status_code == 200 and ("application/json" in active_res.text or "window.c" in active_res.text):
-                                            res = active_res
-                                    except Exception:
-                                        pass
-                        
-                        link = self.decrypt_page_source(res.text) or self.extract_direct_url(res.text)
-                        if link:
-                            return link
-                except Exception as mirror_err:
-                    logger.warning(f"[!] Fehler bei Mirror {domain}: {mirror_err}")
-                    continue
+            # 5. Mirrors nach einem funktionierenden Video-Stream absuchen (parallel)
+            found = self.find_mirror_page(video_id, url)
+            if found:
+                link = self.decrypt_page_source(found[0]) or self.extract_direct_url(found[0])
+                if link:
+                    return link
 
             logger.error("[!] Konnte keinen funktionierenden Video-Stream auf den Mirrors finden.")
             return None
@@ -793,6 +1074,16 @@ class VoeDownloader:
 
     def download(self, url, dest_folder, email=None, password=None):
         logger.info("--- VOE Downloader Start ---")
+
+        # Schon fertig heruntergeladen? Dann gar nicht erst suchen/laden.
+        series_name = self.parse_series_info(url)
+        if series_name:
+            existing = os.path.join(dest_folder, f"{series_name}.mp4")
+            unfinished = any(os.path.exists(existing + ext) for ext in (".aria2", ".part", ".ytdl"))
+            if os.path.exists(existing) and not unfinished and os.path.getsize(existing) > 20 * 1024 * 1024:
+                logger.info(f"[=] Bereits vorhanden, überspringe: {existing}")
+                return True
+
         direct_link = self.get_direct_link(url, email, password)
         
         # Falls der gefundene Link die Website selbst ist, verwerfen
@@ -800,7 +1091,7 @@ class VoeDownloader:
             direct_link = None
 
         if not direct_link:
-            logger.error("[!] AUTOMATISIERUNG GESCHEITERT: Kein gültiger Video-Stream von den VOE-Mirrors antwortet aktuell.")
+            logger.error("[!] Kein Download-Link gefunden - Episode übersprungen.")
             return False
 
         # Dateiname ermitteln oder generieren
@@ -1034,7 +1325,15 @@ def generate_urls_from_range_args(range_str, from_str, to_str, base_url, scraper
     logger.error("[!] Kein gültiges Bereichsformat oder Template angegeben.")
     return []
 
+def episode_label(url):
+    m = re.search(r'staffel-(\d+)/episode-(\d+)', url)
+    if m:
+        return f"S{int(m.group(1)):02d}E{int(m.group(2)):02d}"
+    m = re.search(r'/filme?/film-(\d+)', url)
+    return f"Film{m.group(1)}" if m else url.rstrip('/').rsplit('/', 1)[-1][:20]
+
 def download_single_worker(url, dest_folder, email, password, lang):
+    threading.current_thread().name = episode_label(url)
     try:
         downloader = VoeDownloader(preferred_lang=lang)
         success = downloader.download(url, dest_folder, email=email, password=password)
@@ -1044,7 +1343,6 @@ def download_single_worker(url, dest_folder, email, password, lang):
         return url, False
 
 def download_batch(urls, dest_folder, email, password, lang, max_workers):
-    logger.info(f"[*] Starte Batch-Download von {len(urls)} URLs mit {max_workers} Workern...")
     seen = set()
     unique_urls = []
     for u in urls:
@@ -1063,6 +1361,8 @@ def download_batch(urls, dest_folder, email, password, lang, max_workers):
         logger.warning(f"[!] Worker-Anzahl {max_workers} ist sehr hoch. Begrenze auf 32.")
         max_workers = 32
         
+    max_workers = min(max_workers, len(unique_urls))
+    logger.info(f"[*] Starte Download von {len(unique_urls)} Episoden, {max_workers} gleichzeitig...")
     results = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_url = {
@@ -1075,9 +1375,9 @@ def download_batch(urls, dest_folder, email, password, lang, max_workers):
                 url, success = future.result()
                 results[url] = success
                 if success:
-                    logger.info(f"[+] Batch-Download erfolgreich: {url}")
+                    logger.info(f"[+] Fertig: {episode_label(url)}")
                 else:
-                    logger.error(f"[!] Batch-Download fehlgeschlagen: {url}")
+                    logger.error(f"[!] Fehlgeschlagen: {episode_label(url)}")
             except Exception as e:
                 logger.error(f"[!] Thread-Ausführung fehlgeschlagen für {url}: {e}")
                 results[url] = False
@@ -1089,7 +1389,7 @@ if __name__ == "__main__":
     parser.add_argument("url", nargs="?", help="Die URL des Videos oder der Serien-Episode")
     parser.add_argument("output", nargs="?", help="Zielordner, in den das Video gespeichert werden soll")
     parser.add_argument("--urls", help="Pfad zu einer Textdatei mit einer URL pro Zeile")
-    parser.add_argument("--workers", type=int, default=4, help="Anzahl der parallelen Worker-Threads (Standard: 4)")
+    parser.add_argument("--workers", "-workers", "-w", type=int, default=6, help="Anzahl Episoden, die gleichzeitig geladen werden (Standard: 6)")
     parser.add_argument("--batch", nargs="+", help="Liste von URLs zum Herunterladen (durch Leerzeichen getrennt)")
     parser.add_argument("--range", "-range", help="Staffelbereich-Generierungs-Flag (Format: 'S01E01-S01E10' oder ein URL-Template mit '{}')")
     parser.add_argument("--from", "-from", dest="from_val", help="Startwert für den Bereich")
@@ -1097,6 +1397,10 @@ if __name__ == "__main__":
     parser.add_argument("--email", "-e", help="E-Mail für s.to/aniworld.to Login (zur Umgehung von Captchas)")
     parser.add_argument("--password", "-p", help="Passwort für s.to/aniworld.to Login")
     parser.add_argument("--lang", "-l", default="german", choices=["german", "english", "gersub", "engsub"], help="Bevorzugte Sprache")
+    parser.add_argument("--delay", "-delay", type=float, default=RESOLVE_INTERVAL,
+                        help=f"Sekunden Abstand zwischen zwei Link-Abfragen bei der Seite (Standard: {RESOLVE_INTERVAL:g})")
+    parser.add_argument("--captcha-pause", "-captcha-pause", type=float, default=0, metavar="MINUTEN",
+                        help="Bei Captcha-Sperre so viele Minuten warten und es dann erneut versuchen (Standard: aus)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Ausführliche Logging-Ausgabe (DEBUG Level)")
     parser.add_argument("--quiet", "-q", action="store_true", help="Stumme Logging-Ausgabe (nur ERROR Level)")
     args, unknown = parser.parse_known_args()
@@ -1129,6 +1433,7 @@ if __name__ == "__main__":
         logger.warning(f"[!] Überzählige Argumente werden ignoriert: {' '.join(positional_rem)}")
     
     is_batch_mode = bool(args.urls or args.batch or args.range)
+    RESOLVE_INTERVAL = max(0.0, args.delay)
     
     urls_to_download = []
     dest_folder = args.output or "."
@@ -1164,8 +1469,6 @@ if __name__ == "__main__":
             
     if args.range:
         temp_downloader = VoeDownloader(preferred_lang=args.lang)
-        if args.email and args.password:
-            temp_downloader.load_and_login(args.email, args.password)
         base_url = args.url
         if args.output and not is_url(args.output):
             dest_folder = args.output
@@ -1203,5 +1506,55 @@ if __name__ == "__main__":
         success = downloader.download(u, o, email=args.email, password=args.password)
         sys.exit(0 if success else 1)
     else:
+        from urllib.parse import urlparse
+        site = None
+        for u in urls_to_download:
+            pu = urlparse(u)
+            if pu.scheme and pu.netloc:
+                site = f"{pu.scheme}://{pu.netloc}"
+                break
+
+        # Einmal VOR dem Start einloggen - alle Episoden teilen sich die Session
+        if (args.email and args.password) or load_account():
+            if not VoeDownloader().load_and_login(args.email, args.password, site):
+                interactive_login(site)
+
         results = download_batch(urls_to_download, dest_folder, args.email, args.password, args.lang, args.workers)
+
+        failed = [u for u, ok in results.items() if not ok]
+        # Login war nötig, aber noch nicht da: jetzt (einmal, im Hauptthread) nachfragen
+        if failed and _login_state["needed"] and _login_state["cookies"] is None:
+            if not interactive_login(site):
+                logger.error("[!] Ohne Login geht es nicht. Lege ein Konto an oder starte mit --email/--password.")
+        # Fehlgeschlagene Episoden noch einmal versuchen (nicht bei Captcha-Sperre - das verlängert sie nur)
+        if failed and not _captcha_state["blocked"] and (_login_state["cookies"] is not None or not _login_state["needed"]):
+            logger.info(f"[*] Neuer Versuch für {len(failed)} fehlgeschlagene Episode(n)...")
+            results.update(download_batch(failed, dest_folder, args.email, args.password, args.lang, args.workers))
+
+        # Captcha-Sperre: auf Wunsch warten und später automatisch weitermachen
+        rounds = 0
+        while _captcha_state["blocked"] and args.captcha_pause > 0 and rounds < 8:
+            failed = [u for u, ok in results.items() if not ok]
+            if not failed:
+                break
+            rounds += 1
+            logger.info(f"[*] Captcha-Sperre: warte {args.captcha_pause:g} Minuten, dann Versuch {rounds}/8 für {len(failed)} Episode(n)...")
+            try:
+                time.sleep(args.captcha_pause * 60)
+            except KeyboardInterrupt:
+                break
+            _captcha_state.update(blocked=False, streak=0, relogged=False)
+            results.update(download_batch(failed, dest_folder, args.email, args.password, args.lang, args.workers))
+
+        ok_list = [episode_label(u) for u in urls_to_download if results.get(u)]
+        bad_list = [episode_label(u) for u in urls_to_download if u in results and not results[u]]
+        logger.info(f"=== Fertig: {len(ok_list)}/{len(results)} Episoden erfolgreich ===")
+        if ok_list:
+            logger.info(f"[+] Erfolgreich: {', '.join(ok_list)}")
+        if bad_list:
+            logger.error(f"[!] Fehlgeschlagen: {', '.join(bad_list)}")
+        if _captcha_state["blocked"]:
+            logger.error("[!] Grund: Die Seite verlangt gerade für jeden Link ein Captcha (vorübergehende Sperre).")
+            logger.error("[!] Starte später einfach denselben Befehl erneut, fertige Folgen werden übersprungen.")
+            logger.error("[!] Oder automatisch warten lassen: denselben Befehl mit  --captcha-pause 30  anhängen.")
         sys.exit(0 if results and all(results.values()) else 1)
